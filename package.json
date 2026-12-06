@@ -1,0 +1,59 @@
+{
+  "name": "dsh-memory-box",
+  "version": "0.2.1",
+  "displayName": "Memory Box",
+  "description": "Memory Box（记忆队列）：实时查看并控制 OpenViking 记忆写入队列——按会话显示待写条数、单条保留/关闭/清理/恢复、整体暂停/恢复、手动补写 100 条、服务离线诊断。附带跨 Agent 命令行工具（tools/memory_box.py）与 SKILL.md，Codex/Trae/Claude Code 等也能用。",
+  "type": "module",
+  "main": "index.js",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/huaiaishuai/dsh-memory-box.git"
+  },
+  "homepage": "https://github.com/huaiaishuai/dsh-memory-box#readme",
+  "bugs": {
+    "url": "https://github.com/huaiaishuai/dsh-memory-box/issues"
+  },
+  "author": "麻瓜君",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "dsh",
+    "memory",
+    "openviking",
+    "queue",
+    "memory-queue",
+    "agent-memory"
+  ],
+  "engines": {
+    "node": ">=20",
+    "dsh": ">=0.2.0 <0.3.0"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "icon.svg",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md",
+    "SKILL.md",
+    "使用说明.txt",
+    "tools"
+  ],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-conversation"]
+    }
+  }
+}

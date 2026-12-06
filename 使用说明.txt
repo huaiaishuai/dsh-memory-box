@@ -1,0 +1,224 @@
+﻿Memory Box（记忆队列面板）使用说明
+=====================================
+版本：0.2.1
+类型：DeepSeek Harness（DSH）本地插件（Host 半边 + 浏览器半边）
+适用：DSH 0.2.x（在 0.2.2-rc.3 上验证），Windows
+
+-------------------------------------------------------------
+一、它是干什么的
+-------------------------------------------------------------
+Memory Box 是 OpenViking 记忆写入队列的"看板"。
+
+你和 AI 的对话会被 DSH 的 OpenViking 插件切成一条条内容，先排队，
+再由后台写进 OpenViking 记忆库。网络不稳或服务没启动时，这些内容会
+堆在本地待写目录里，越积越多，但你在界面上完全看不见。
+
+Memory Box 做的事：
+  1. 把这些"待写条目"实时显示出来（按会话归类，能看条数、时间、内容摘要）；
+  2. 让你能控制它们：保留 / 关闭 / 清理 / 恢复；
+  3. 能整体暂停或恢复写入；
+  4. 服务连不上时，告诉你为什么、怎么修，并能一键让 AI 自己修；
+  5. 卡住不写时，可以手动"补写 100 条"推一把。
+
+-------------------------------------------------------------
+一点五、两种用法（先看这里）
+-------------------------------------------------------------
+用法 A：在 DeepSeek Harness 里用图形面板（本包里的插件 memory-box/）
+        右下角小胶囊，点开就是队列看板。安装见第三节。
+
+用法 B：在任意 Agent 里用命令行（Codex / Trae / Claude Code / WorkBuddy / 豆包…）
+        不需要 DSH，只要 Python 3.8+，用 tools/memory_box.py：
+
+          python tools/memory_box.py status            队列总览 + 服务状态
+          python tools/memory_box.py list              看条目（文件名/会话/摘要）
+          python tools/memory_box.py list --state hold 只看已关闭
+          python tools/memory_box.py hold    <文件名>  关闭这一条
+          python tools/memory_box.py discard <文件名>  清理这一条（可恢复）
+          python tools/memory_box.py restore <文件名>  恢复
+          python tools/memory_box.py pause / resume    整体暂停 / 恢复
+          python tools/memory_box.py replay --limit 100 手动补写
+          python tools/memory_box.py diagnose          服务诊断
+
+        完整命令表：tools/README.md
+        给 Agent 直接读的技能说明：SKILL.md（放到对方的 skills 目录即可）
+
+两种用法读写的是同一批队列文件、同一个 OpenViking 接口，可以混用：
+在 DSH 面板里点“关闭”的条目，命令行也能 restore；反之亦然。
+
+-------------------------------------------------------------
+二、运行前提（缺一不可）
+-------------------------------------------------------------
+1) DSH 桌面版或 dsh web，版本 0.2.x（0.2.2-rc.3 实测可用）。
+2) 已安装 OpenViking 记忆插件（@openviking/dsh-memory-plugin）。
+   Memory Box 只是"看板"，它不自己产生记忆；队列本来就是 OpenViking 写的。
+3) OpenViking 服务在运行（默认 http://127.0.0.1:1933），
+   配置在  C:\Users\<你的用户名>\.openviking\ovcli.conf
+   形如：{"url":"http://127.0.0.1:1933"}
+   服务端配置在 .openviking\ov.conf，启动脚本 .openviking\start-server.cmd。
+
+如果 OpenViking 没装：Memory Box 仍能安装和打开，但队列永远为空。
+
+-------------------------------------------------------------
+三、安装方法（两种，任选一种）
+-------------------------------------------------------------
+方法 A：DSH 图形界面安装（推荐）
+  1. 把 Memory-Box 整个文件夹放到一个不会被删的位置，例如：
+     C:\Users\<你的用户名>\.dsh\profiles\desktop\local-plugins\memory-box
+     （必须放在 profile 目录里面，DSH 才会去解析它依赖的内置包）
+  2. 打开 DSH 左侧「插件」页 → 右上「添加插件」→ 选择"本地目录"→
+     选中上面这个内存目录 → 安装。
+  3. 安装完插件页会出现 memory-box 卡片，开关显示"启用中"。
+  4. 按 Ctrl + Shift + R 刷新页面。
+
+方法 B：命令行 / 手动（适合批处理或别的 agent）
+  1. 同样先把目录放到：
+     %USERPROFILE%\.dsh\profiles\desktop\local-plugins\memory-box
+  2. 编辑 profile 的 package.json，加入依赖：
+     "memory-box": "link:C:/Users/<用户名>/.dsh/profiles/desktop/local-plugins/memory-box"
+  3. 在该 profile 目录执行一次 pnpm install（或让 DSH 重启时自行协调）。
+  4. 把插件的 cordis.patch.yml 内容（插入一行 memory-box）追加到
+     profile 的 cordis.patch.yml，或者直接让 DSH 的插件管理器登记。
+  5. 重启 DSH，插件页应出现 memory-box。
+
+注意：不要把它放在 DSH 安装目录（Program Files）里，也不要用工作区
+之外的路径做 link，否则会因为解析不到 @deepseek-ai/* 内置包而加载失败。
+
+-------------------------------------------------------------
+四、界面在哪、怎么看
+-------------------------------------------------------------
+安装后，页面右下角会出现一个小胶囊：
+
+    ● Memory Box  123
+
+  ● 圆点 = 服务状态（绿=在线，红=离线）
+  数字   = 当前待写条数（排队中 + 正在写入）
+
+点胶囊展开面板（宽 390px，最高 64% 屏高，内部可滚动）：
+
+  顶栏：Memory Box · 提示(!) · 写入中/已暂停 · 关闭(×)
+  第二行：本轮进度 % · 已导入 N · 已排队 N · 服务在线/离线
+  进度条：本次运行期间 已写入 / (已写入 + 待写)
+  分区（全部默认收起，点标题展开）：
+    ▸ 已排队 (N)
+    ▸ 已关闭 (N)
+    ▸ 已清理 (N)
+    ▸ 已导入 (N)
+  底部：待写 / 已关闭 / 已清理 / 已导入 / 体积 / 队列目录
+        这些数字都可点，点了会展开对应分区并滚过去
+
+-------------------------------------------------------------
+五、每个按钮的意思
+-------------------------------------------------------------
+【保留】把条目留在队列里，按顺序自动写入记忆库（等于什么都不做）。
+
+【关闭】这次先不写：条目移到 pending.hold 暂存。
+        DSH 下次启动时会自动放回队列继续录入。
+        后悔了：在「已关闭」分区点「恢复」。
+
+【清理】不写这一条：移动到 pending.discard 暂存，不参与写入。
+        后悔了：在「已清理」分区点「恢复」，会放回队列。
+
+【恢复】把 已关闭 / 已清理 的条目放回「已排队」。
+        点击后底部会出现绿色提示「已恢复 1 条」。
+
+【写入中 / 已暂停】（右上开关）整体开关：
+        暂停时新内容照常排队，但一条都不会写进记忆库；
+        恢复后按顺序补写。数据不会丢。
+
+【补写 100 条】OpenViking 平时只在新会话启动时补写（每次最多 50 条），
+        所以服务恢复后队列可能长时间不动。点它一次就手动写 100 条，
+        连点几次即可清空积压。成功后会出现在「已导入」。
+
+【清空】（在「已导入」里）只清空这份"已导入记录"列表，
+        不会删除已经写进记忆库的记忆，也不影响排队内容，可放心点。
+
+【服务离线】红色字，可点击：展开诊断卡片
+        - 结论：服务未启动 / 配置缺失 / 超时 / 未知
+        - 证据：地址、错误、server.log 末尾
+        - 手动步骤：双击 start-server.cmd、看日志、访问 /health
+          （卡片里的文件路径都可以点：.cmd 直接运行，日志/配置打开所在目录）
+        - 「自动修复」：在默认工作区新建一个会话，自动把诊断结果和修复要求
+          发给 AI，让它自己排查修复；面板里有转圈+秒数进度，服务上线自动变绿
+        - 「复制修复指令」：把同一段指令复制到剪贴板，自己粘贴到新会话也可以
+
+-------------------------------------------------------------
+六、数据都在哪（重要）
+-------------------------------------------------------------
+待写队列主目录： C:\Users\<用户名>\.openviking\pending
+  每条记忆一个 .json 文件；正在写的会临时改名成 .processing。
+
+同级的暂存目录：
+  pending.paused    整体暂停时，队列被改名到这里
+  pending.hold      「关闭」的条目
+  pending.discard   「清理」的条目
+  （都可以手动把文件拷回 pending 来恢复，但建议用面板按钮）
+
+服务端：
+  .openviking\ovcli.conf    客户端配置（url、可选 api_key）
+  .openviking\ov.conf       服务端配置（模型、向量库等）
+  .openviking\server.log    服务日志
+  .openviking\start-server.cmd  启动脚本
+
+安全说明：
+  - 面板所有操作只在本机"移动文件"，不删原始内容；
+  - 「清空」只清记录列表，不动记忆库；
+  - 清理掉的内容仍在 pending.discard 里，可人工找回。
+
+-------------------------------------------------------------
+七、常见问题
+-------------------------------------------------------------
+Q1：装了以后右下角没有胶囊？
+   A：Ctrl + Shift + R 硬刷新；再确认插件页里 memory-box 是"启用中"；
+      仍没有就看 DSH 控制台是否有 slot 冲突。
+
+Q2：队列一直不动、导入中始终为 0？
+   A：先看服务是否在线。OpenViking 只在新会话开始时补写，
+      所以要么开新会话，要么点「补写 100 条」。
+
+Q3：点「恢复」没反应？
+   A：可能条目已被自动放回队列（关闭的条目在 DSH 启动时会自动恢复）。
+      刷新面板即可，底部也会提示"已恢复"。
+
+Q4：服务起不来？
+   A：点「服务离线」看诊断。常见原因：
+      - 没启动：双击 .openviking\start-server.cmd
+      - 端口被占/进程崩：看 server.log 末尾的 Traceback
+      - 配置缺失：新建 ovcli.conf，写 {"url":"http://127.0.0.1:1933"}
+
+Q5：能卸载吗？
+   A：插件页找到 memory-box → 右上「…」→ 卸载。
+      卸载不会删除任何记忆或队列文件。
+
+Q6：会影响别的插件吗？
+   A：不会。它只读队列目录、只注册自己的两个 HTTP 接口和右下角浮层。
+      唯一"副作用"是补写会消耗 OpenViking 服务的处理能力。
+
+-------------------------------------------------------------
+八、技术细节（给接手的开发者/agent）
+-------------------------------------------------------------
+包名：memory-box
+入口：index.js（Host 半边，Node）
+界面：client.js（浏览器半边，window.__ModuleLoader__ 工厂）
+跨 Agent：tools/memory_box.py（纯 Python 标准库，不依赖 DSH）+ SKILL.md
+挂载：cordis.patch.yml 插入一行 { id: memory-box, name: memory-box }
+Host 依赖：connection（connection.fetch.register 注册接口）
+接口：
+  POST /api/memory-box/state            队列状态
+  POST /api/memory-box/action           {file, action: keep|hold|discard|restore}
+  POST /api/memory-box/toggle           {paused: boolean}
+  POST /api/memory-box/replay           {limit: number}
+  POST /api/memory-box/clear-imported   清空已导入记录
+  POST /api/memory-box/diagnose         服务诊断
+  POST /api/memory-box/autofix          新建会话并自动修复
+  POST /api/memory-box/open             {path} 打开/运行本地路径
+  POST /api/memory-box/empty-sessions   空会话扫描（界面已移除，接口保留）
+  POST /api/memory-box/delete-empty     {sessionIds: []} 删除空会话（移到 trash）
+界面槽位：shell.overlay（右下角浮层），不依赖 ui-primitives。
+
+移植到非 DSH 的 agent 时注意：
+  - 它读的是 DSH/OpenViking 的目录约定（.openviking/pending），
+    换平台要自行替换 rootDir() 与鉴权方式；
+  - 自动修复依赖 DSH 的 agents 服务，非 DSH 环境不可用，
+    可以只用诊断+复制指令的部分。
+
+—— 说明结束 ——
