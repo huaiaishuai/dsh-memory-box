@@ -126,10 +126,10 @@ window.__ModuleLoader__.load({
     }
 
     function Title({ item }) {
-      const text = item.title || short(item.sessionId);
+      const text = item.title || short(item.sessionId) || "写入记录";
       return h("span", {
         style: { fontWeight: 600, color: C.text, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 165 },
-        title: item.title ? item.title + " (" + item.sessionId + ")" : item.sessionId,
+        title: item.title ? item.title + " (" + item.sessionId + ")" : item.sessionId || "写入记录",
       }, text);
     }
 
@@ -209,20 +209,38 @@ window.__ModuleLoader__.load({
     }
 
     function ImportedRow({ item }) {
-      return h("div", { style: { borderTop: "1px solid " + C.border, padding: "5px 0", display: "flex", flexDirection: "column", gap: 2 } },
-        h("div", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 11.5 } },
+      const [open, setOpen] = React.useState(false);
+      const rows = [
+        ["会话", item.title || item.sessionId || "（未知会话）"],
+        ["会话 ID", item.sessionId || "-"],
+        ["写入时间", item.importedAt ? new Date(item.importedAt).toLocaleString() : "-"],
+      ];
+      if (item.name) rows.push(["队列文件", item.name]);
+      return h("div", { style: { borderTop: "1px solid " + C.border } },
+        h("div", {
+          role: "button",
+          onClick: () => setOpen(!open),
+          style: { padding: "6px 0", display: "flex", alignItems: "center", gap: 6, fontSize: 11.5, cursor: "pointer" },
+        },
           h("span", { style: { color: C.ok } }, "✓"),
+          h("span", { style: { color: C.muted, fontSize: 10 } }, open ? "▾" : "▸"),
           h(Title, { item }),
           h("span", { style: { flex: 1 } }),
           h("span", { style: { color: C.muted, fontSize: 10.5 } }, item.type + " · " + ago(item.importedAt)),
         ),
-        item.preview && h("div", {
-          style: {
-            color: C.muted, fontSize: 10.5, lineHeight: 1.4, paddingLeft: 14,
-            display: "-webkit-box", WebkitLineClamp: 1, WebkitBoxOrient: "vertical",
-            overflow: "hidden", wordBreak: "break-word",
-          },
-        }, item.preview),
+        open && h("div", { style: { padding: "0 0 8px 24px", display: "flex", flexDirection: "column", gap: 3, fontSize: 10.5 } },
+          rows.map(([k, v]) => h("div", { key: k, style: { display: "flex", gap: 6 } },
+            h("span", { style: { color: C.muted, minWidth: 54 } }, k),
+            h("span", { style: { color: C.text, flex: 1, wordBreak: "break-all" } }, String(v)),
+          )),
+          h("div", { style: { marginTop: 3, color: C.muted, lineHeight: 1.55, whiteSpace: "pre-wrap", wordBreak: "break-word" } },
+            item.preview
+              ? item.preview
+              : item.sessionId
+                ? "这条是历史补录：内容已写入记忆库，队列文件已被 OpenViking 删除，所以没有摘要。可在记忆库里按会话标题查看。"
+                : "这条记录来自 OpenViking 的服务日志：写入已确认成功（HTTP 2xx），但没有捕获到对应的队列文件，所以看不到内容摘要。",
+          ),
+        ),
       );
     }
 
@@ -246,7 +264,7 @@ window.__ModuleLoader__.load({
       return h("span", null, parts);
     }
 
-    function Diagnosis({ data, onFix, fixing, result, onOpen, progress, onCopy }) {
+    function Diagnosis({ data, onFix, fixing, result, onOpen, progress, onCopy, onCleanup }) {
       const [expanded, setExpanded] = React.useState(false);
       return h("div", {
         style: {
@@ -255,8 +273,8 @@ window.__ModuleLoader__.load({
           fontSize: 11.5, lineHeight: 1.55, color: C.text,
         },
       },
-        h("div", { style: { fontWeight: 700, color: C.bad, marginBottom: 3 } },
-          "服务离线 · " + (data.kind || "未知")),
+        h("div", { style: { fontWeight: 700, color: data.up ? C.ok : C.bad, marginBottom: 3 } },
+          "服务状态 · " + (data.up ? "正常" : "离线")),
         h("div", { style: { marginBottom: 4 } }, data.headline || ""),
         expanded && data.detail?.filter(Boolean).length > 0 && h("div", { style: { color: C.muted, whiteSpace: "pre-wrap", marginBottom: 4 } },
           data.detail.filter(Boolean).map((line, i) => h("div", { key: i }, h(PathText, { text: line, onOpen })))),
@@ -284,9 +302,47 @@ window.__ModuleLoader__.load({
             type: "button", onClick: onCopy,
             style: { border: "1px solid " + C.border, background: "transparent", color: C.muted, borderRadius: 6, padding: "3px 8px", fontSize: 11, cursor: "pointer" },
           }, "复制修复指令"),
+          h("button", {
+            type: "button", onClick: onCleanup,
+            style: { border: "1px solid " + C.border, background: "transparent", color: C.muted, borderRadius: 6, padding: "3px 8px", fontSize: 11, cursor: "pointer" },
+          }, "清理修复痕迹"),
+          h(Tip, { text: "只删「自动修复」自己新建的那个修复会话：移到 .dsh\\trash-sessions（可找回），再从工作区列表移除。\n\n你自己的会话、分组、记忆、队列条目一律不碰——它只认自动修复时登记过的那几个会话 id，没有登记的一个都不会动。" }),
         ),
         result && h("div", { style: { marginTop: 6, color: result.ok ? C.ok : C.bad, whiteSpace: "pre-wrap" } }, result.text),
       );
+    }
+
+    class Boundary extends React.Component {
+      constructor(props) {
+        super(props);
+        this.state = { error: null };
+      }
+      static getDerivedStateFromError(error) {
+        return { error };
+      }
+      componentDidCatch(error) {
+        try { console.error("[memory-box] render error", error); } catch { /* 忽略 */ }
+      }
+      render() {
+        if (this.state.error) {
+          const message = String((this.state.error && this.state.error.message) || this.state.error);
+          return h("div", {
+            style: {
+              position: "fixed", bottom: 56, right: 14, width: 320, padding: "10px 12px", zIndex: 2147483000,
+              borderRadius: 10, border: "1px solid #d64545", background: "#fff", color: "#222",
+              boxShadow: "0 8px 24px rgba(0,0,0,.18)", fontSize: 11.5, lineHeight: 1.5,
+            },
+          },
+            h("div", { style: { fontWeight: 700, color: "#d64545", marginBottom: 4 } }, "Memory Box 面板出错"),
+            h("div", { style: { color: "#666", wordBreak: "break-word", marginBottom: 6 } }, message),
+            h("div", { style: { display: "flex", gap: 8 } },
+              h("button", { type: "button", onClick: () => this.setState({ error: null }), style: { cursor: "pointer" } }, "重试"),
+              h("button", { type: "button", onClick: () => location.reload(), style: { cursor: "pointer" } }, "刷新页面"),
+            ),
+          );
+        }
+        return this.props.children;
+      }
     }
 
     function Panel({ getRemote }) {
@@ -327,8 +383,12 @@ window.__ModuleLoader__.load({
         try {
           const r = await fetch(BASE + "/state", { method: "POST" });
           const body = await r.json();
-          if (body.ok) { setState(body.value); setError(null); }
-          else setError(body.error?.message || "读取失败");
+          if (body.ok) {
+            setState(body.value);
+            setError(null);
+            // 服务已恢复：把之前缓存的“离线”诊断卡片收掉，避免红卡片和“服务在线”打架
+            if (body.value?.server?.up) setDiag((old) => (old && !old.up ? null : old));
+          } else setError(body.error?.message || "读取失败");
         } catch (e) {
           setError(e instanceof Error ? e.message : String(e));
         }
@@ -462,6 +522,28 @@ window.__ModuleLoader__.load({
         setTimeout(tick, 1500);
       };
 
+      const cleanupFix = async () => {
+        if (!window.confirm("删除自动修复时新建的会话？\n会话会移到 .dsh\\trash-sessions（可找回），并从工作区列表移除。你自己原有的会话不会被碰。")) return;
+        try {
+          const r = await fetch(BASE + "/cleanup-fix", { method: "POST" });
+          const doc = await r.json();
+          const v = doc.value || {};
+          if (!doc.ok) throw new Error(doc.error?.message || "清理失败");
+          if (v.none) { setToast("没有需要清理的修复会话"); window.alert("没有需要清理的修复会话。\n\n说明：只有用「自动修复」新建过的会话才会被记录并清理。"); return; }
+          const removed = (v.removed || []).length;
+          setToast("已清理 " + removed + " 个修复会话 · 重启 Harness 后列表更新");
+          window.alert(
+            "清理完成：已删除 " + removed + " 个自动修复创建的会话（可找回：.dsh\\trash-sessions）。\n\n" +
+            "⚠ 重要：左侧列表现在可能还显示着它们，这是界面缓存。\n" +
+            "请完全退出 Harness（关掉窗口/托盘退出）再重新打开，列表就会恢复成自动修复之前的样子。\n\n" +
+            "你自己的对话和分组没有任何改动。"
+          );
+          load();
+        } catch (e) {
+          setToast("清理失败：" + (e instanceof Error ? e.message : String(e)));
+        }
+      };
+
       const autoFix = async () => {
         if (fixing) return;
         setFixing(true);
@@ -470,8 +552,9 @@ window.__ModuleLoader__.load({
         setFixElapsed(0);
         try {
           const d = diag || (await (await fetch(BASE + "/diagnose", { method: "POST" })).json()).value;
-          if (d?.up) { setFixPhase("ok"); setFixResult({ ok: true, text: "服务其实已经在线了。" }); return; }
-          const remote = getRemote?.();
+          if (d?.up) { setFixPhase("ok"); setFixResult({ ok: true, text: "服务状态正常，无需修复。" }); setToast("服务状态正常，无需修复"); return; }
+          let remote;
+          try { remote = getRemote(); } catch { remote = undefined; }
           if (!remote?.session?.create) {
             const r = await fetch(BASE + "/autofix", { method: "POST" });
             const doc = await r.json();
@@ -485,6 +568,11 @@ window.__ModuleLoader__.load({
           const created = await remote.session.create(d?.workspaceId ? { workspaceId: d.workspaceId } : { cwd: d?.workspacePath });
           if (!created?.ok) throw new Error(created?.error?.message || "创建修复会话失败");
           const sessionId = created.value.sessionId;
+          // 登记给后台，这样「清理修复痕迹」才认得这个会话
+          fetch(BASE + "/register-fix", {
+            method: "POST", headers: { "content-type": "application/json" },
+            body: JSON.stringify({ sessionId }),
+          }).catch(() => {});
           const sent = await remote.session.prompt({
             requestId: (crypto?.randomUUID?.() || String(Date.now() + Math.random())),
             sessionId,
@@ -506,7 +594,8 @@ window.__ModuleLoader__.load({
       };
 
       const up = state?.server?.up;
-      const dot = up === undefined ? C.muted : up ? C.ok : C.bad;
+      const paused = !!state?.paused;
+      const dot = paused ? C.warn : up === undefined ? C.muted : up ? C.ok : C.bad;
       const counts = state?.counts || { queued: 0, processing: 0, imported: 0, hold: 0, discard: 0, total: 0 };
       const percent = state?.progress?.percent ?? 0;
       const anchor = LEFT ? { left: 14 } : { right: 14 };
@@ -547,7 +636,9 @@ window.__ModuleLoader__.load({
             h("button", {
               type: "button", role: "switch", "aria-checked": !!state?.paused, disabled: busy,
               onClick: () => send("/toggle", { paused: !state.paused }),
-              title: state?.paused ? "恢复写入" : "暂停写入",
+              title: state?.paused
+                ? "点一下恢复：重启 OpenViking 服务，把排队的记忆补写进去"
+                : "点一下暂停：停掉 OpenViking 服务，新记忆只排队不写入（服务在线时是直写，只有停服务才拦得住）",
               style: {
                 border: "1px solid " + C.border, borderRadius: 999,
                 background: state?.paused ? "rgba(214,69,69,.12)" : "transparent",
@@ -575,10 +666,16 @@ window.__ModuleLoader__.load({
               h(Tip, { text: TIPS.progress }),
               h("span", { style: { flex: 1 } }),
               h("span", {
-                onClick: openDiagnosis,
-                title: up ? "服务在线" : "点击查看离线原因和自动修复",
-                style: { color: up ? C.ok : C.bad, cursor: "pointer", textDecoration: up ? "none" : "underline dotted" },
-              }, up ? "服务在线" : "服务离线"),
+                onClick: paused ? undefined : openDiagnosis,
+                title: paused
+                  ? "已暂停：OpenViking 服务已停止，新记忆只会排队、不会写入。点右上「已暂停」恢复。"
+                  : up ? "服务在线" : "点击查看离线原因和自动修复",
+                style: {
+                  color: paused ? C.warn : up ? C.ok : C.bad,
+                  cursor: paused ? "default" : "pointer",
+                  textDecoration: !paused && !up ? "underline dotted" : "none",
+                },
+              }, paused ? "已暂停 · 服务已停" : up ? "服务在线" : "服务离线"),
             ),
             h("div", { style: { height: 6, borderRadius: 999, background: "rgba(127,127,127,.18)", overflow: "hidden" } },
               h("div", {
@@ -593,7 +690,7 @@ window.__ModuleLoader__.load({
           ),
 
           h("div", { ref: scrollRef, style: { overflowY: "auto", padding: "0 10px 10px", flex: 1, minHeight: 0 } },
-            diag && h(Diagnosis, { data: diag, onFix: autoFix, fixing, result: fixResult, onOpen: openPath, progress: progressNode, onCopy: copyPrompt }),
+            diag && h(Diagnosis, { data: diag, onFix: autoFix, fixing, result: fixResult, onOpen: openPath, progress: progressNode, onCopy: copyPrompt, onCleanup: cleanupFix }),
             error && h("div", { style: { color: C.bad, fontSize: 11.5, padding: "0 0 6px", whiteSpace: "pre-wrap" } }, error),
             h(Section, { id: "queued", title: "已排队", count: counts.queued, open: openMap.queued, onToggle: () => toggleSection("queued"),
               action: h("button", {
@@ -690,11 +787,22 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ["slots"],
+      inject: ["slots", "remote"],
       apply(ctx) {
-        const getRemote = () => (typeof ctx.get === "function" ? ctx.get("remote") : undefined) ?? ctx.remote;
+        const getRemote = () => {
+      // ctx.remote 在未注入时会抛异常，必须包起来；没有 remote 就走后台 /autofix
+      try {
+        const fromGet = typeof ctx.get === "function" ? ctx.get("remote") : undefined;
+        if (fromGet?.session?.create) return fromGet;
+      } catch { /* 没有注入 */ }
+      try {
+        return ctx.remote?.session?.create ? ctx.remote : undefined;
+      } catch {
+        return undefined;
+      }
+    };
         ctx.slots.inject("shell.overlay", () =>
-          ctx.slots.register({ name: "shell.overlay", id: "memory-box", order: 90 }, (props) => h(Panel, { ...props, getRemote })),
+          ctx.slots.register({ name: "shell.overlay", id: "memory-box", order: 90 }, (props) => h(Boundary, null, h(Panel, { ...props, getRemote }))),
         );
       },
     };

@@ -9,7 +9,7 @@
  *   pending.discard 单条“清理”：不参与写入，可一键恢复
  */
 
-import { mkdir, readdir, readFile, rename, stat, unlink } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
@@ -23,6 +23,7 @@ const MAX_QUEUED = 300;
 const MAX_IMPORTED = 100;
 const MAX_SIDES = 200;
 
+const PAUSE_FLAG = join(homedir(), ".openviking", "memory-box-paused");
 const rootDir = () => process.env.OPENVIKING_PENDING_DIR || join(homedir(), ".openviking", "pending");
 const dirOf = (kind) =>
   kind === "pending" ? rootDir() : kind === "paused" ? rootDir() + ".paused" : join(rootDir() + "." + kind);
@@ -103,8 +104,126 @@ async function readMeta(dir, name) {
 
 // ── 本轮状态 ─────────────────────────────────────────────
 let snapshot = new Map();
-let imported = [];
 const suppressed = new Map();
+
+// ── 已导入记录（落盘，重启页面/插件都不丢）────────────────
+const IMPORTED_STORE = join(ovHome(), "memory-box-imported.json");
+const MAX_STORE = 500;
+let store = { clearedBefore: 0, tasks: [], records: [], lastWorkRowid: 0 };
+let storeLoaded = false;
+let lastDbScan = 0;
+let saveTimer = null;
+let saving = false;
+
+async function loadStore() {
+  if (storeLoaded) return store;
+  storeLoaded = true;
+  try {
+    const raw = JSON.parse(await readFile(IMPORTED_STORE, "utf8"));
+    if (raw && Array.isArray(raw.records)) {
+      store = {
+        clearedBefore: Number(raw.clearedBefore) || 0,
+        tasks: Array.isArray(raw.tasks) ? raw.tasks.filter((t) => typeof t === "string") : [],
+        records: raw.records.filter((r) => r && typeof r === "object"),
+        lastWorkRowid: Number(raw.lastWorkRowid) || 0,
+      };
+    }
+  } catch {
+    // 首次运行，没有记录文件
+  }
+  if (store.records.length > MAX_STORE) store.records = store.records.slice(-MAX_STORE);
+  return store;
+}
+
+function scheduleSave() {
+  if (saving || saveTimer) return;
+  saveTimer = setTimeout(async () => {
+    saveTimer = null;
+    saving = true;
+    try {
+      await mkdir(ovHome(), { recursive: true });
+      await writeFile(IMPORTED_STORE, JSON.stringify(store), "utf8");
+    } catch {
+      // 写不了也不影响面板
+    } finally {
+      saving = false;
+    }
+  }, 1200);
+}
+
+function pushRecord(record) {
+  const key = record.base || record.sessionId + ":" + record.at;
+  if (store.records.some((r) => (r.base || r.sessionId + ":" + r.at) === key)) return;
+  store.records.push(record);
+  if (store.records.length > MAX_STORE) store.records = store.records.slice(-MAX_STORE);
+  scheduleSave();
+}
+
+/** 从 OpenViking 任务库增量统计写入成功的条目（每条 Embedding / Inline 完成 = 一条记忆写入）。 */
+async function scanDbWrites(titles) {
+  let db = null;
+  try {
+    const { DatabaseSync } = await import("node:sqlite");
+    db = new DatabaseSync(join(ovHome(), "data", "task_store", "tasks.db"), { readOnly: true });
+    const rows = db
+      .prepare(
+        "select w.rowid as rid, w.finished_at as at, w.task_id as tid, t.resource_id as sid, t.task_type as ttype " +
+          "from ov_tasks_works w left join ov_tasks t on t.task_id = w.task_id " +
+          "where w.rowid > ? and w.state = 'done' and w.queue_name in ('Embedding','Inline') " +
+          "order by w.rowid limit 300"
+      )
+      .all(Number(store.lastWorkRowid) || 0);
+    if (!rows.length) return 0;
+    let added = 0;
+    let maxRowid = Number(store.lastWorkRowid) || 0;
+    for (const row of rows) {
+      const rid = Number(row.rid) || 0;
+      if (rid > maxRowid) maxRowid = rid;
+      const at = (Number(row.at) || 0) * 1000;
+      if (!at || at <= store.clearedBefore) continue;
+      // 同一时刻已经由“看到队列文件消失”记过，就不重复
+      if (store.records.some((r) => r.source !== "db" && Math.abs((r.at || 0) - at) < 4000)) continue;
+      const sessionId = row.ttype === "session_commit" ? String(row.sid || "") : "";
+      store.records.push({
+        base: "work:" + rid,
+        name: "",
+        sessionId,
+        title: sessionId ? titles.get(sessionId) || "" : "",
+        type: sessionId ? "写入" : "记忆条目",
+        preview: "",
+        at,
+        source: "db",
+      });
+      added += 1;
+    }
+    const movedWatermark = maxRowid !== (Number(store.lastWorkRowid) || 0);
+    store.lastWorkRowid = maxRowid;
+    if (added > 0 || movedWatermark) {
+      if (store.records.length > MAX_STORE) store.records = store.records.slice(-MAX_STORE);
+      scheduleSave();
+    }
+    return added;
+  } catch {
+    // node:sqlite 不可用或库被占用：只做前向的“文件消失”记录
+    return 0;
+  } finally {
+    try { db?.close?.(); } catch { /* 忽略 */ }
+  }
+}
+function importedView(titles) {
+  return store.records
+    .map((r) => ({
+      base: r.base || "",
+      name: r.name || "",
+      sessionId: r.sessionId || "",
+      title: r.title || titles.get(r.sessionId) || "",
+      type: r.type || "写入",
+      preview: r.preview || "",
+      importedAt: Number(r.at) || 0,
+    }))
+    .sort((a, b) => b.importedAt - a.importedAt)
+    .slice(0, MAX_IMPORTED);
+}
 
 function suppress(bases) {
   const until = Date.now() + 60000;
@@ -116,7 +235,7 @@ const invalidate = () => { cache = { at: 0, value: null }; };
 
 async function collect() {
   const titles = await sessionTitles();
-  const paused = await exists(dirOf("paused"));
+  const paused = await exists(PAUSE_FLAG);
 
   const queuedNames = await namesIn(dirOf("pending"), ".json");
   const processingNames = await namesIn(dirOf("pending"), ".processing");
@@ -201,14 +320,27 @@ async function collect() {
     discard.push(meta);
   }
 
+  await loadStore();
+  if (Date.now() - lastDbScan > 3000) {
+    lastDbScan = Date.now();
+    await scanDbWrites(titles);
+  }
+
   const seen = new Set([...current.keys(), ...holdNames.map(baseOf), ...discardNames.map(baseOf)]);
   for (const [base, meta] of snapshot) {
     if (seen.has(base)) continue;
     if (suppressed.has(base) && suppressed.get(base) > Date.now()) continue;
-    imported.unshift({ ...meta, importedAt: Date.now() });
+    pushRecord({
+      base,
+      name: meta.name || "",
+      sessionId: meta.sessionId || "",
+      title: meta.title || titles.get(meta.sessionId) || "",
+      type: meta.type || "写入",
+      preview: meta.preview || "",
+      at: Date.now(),
+    });
   }
   for (const [k, until] of suppressed) if (until < Date.now()) suppressed.delete(k);
-  if (imported.length > MAX_IMPORTED) imported = imported.slice(0, MAX_IMPORTED);
   snapshot = current;
 
   const byNewest = (a, b) => (b.createdAt || 0) - (a.createdAt || 0);
@@ -217,7 +349,7 @@ async function collect() {
   hold.sort(byNewest);
   discard.sort(byNewest);
 
-  const importedCount = imported.length;
+  const importedCount = store.records.length;
   const total = importedCount + queued.length + processing.length;
 
   return {
@@ -238,7 +370,7 @@ async function collect() {
       .sort((a, b) => b.queued + b.processing - (a.queued + a.processing)),
     queued: queued.slice(0, MAX_QUEUED),
     processing,
-    imported: imported.slice(0, MAX_IMPORTED),
+    imported: importedView(titles),
     hold: hold.slice(0, MAX_SIDES),
     discard: discard.slice(0, MAX_SIDES),
     retrying,
@@ -420,36 +552,58 @@ function buildFixPrompt(diag) {
 
 let ctxRef = null;
 
+function svc(name) {
+  try {
+    return ctxRef?.get?.(name);
+  } catch {
+    return undefined;
+  }
+}
+
 async function autoFix() {
   const diag = await diagnose();
   if (diag.up) return { ok: true, alreadyUp: true };
-  const agents = ctxRef.get("agents");
+  const agents = svc("agents");
   if (!agents || typeof agents.create !== "function") {
-    return { ok: false, message: "无法创建会话（agents 服务不可用）" };
+    return { ok: false, message: "无法创建会话（当前 DSH 没提供 agents 服务）" };
   }
   const workspace = await defaultWorkspace();
-  const cwd = workspace.path;
+  const cwd = workspace.path || process.cwd();
   const sessionId = "session-" + randomUUID();
-  const defaults = ctxRef.get("agentDefaultModel");
-  const selection = typeof defaults?.currentSelection === "function" ? defaults.currentSelection() : undefined;
-  const { agent } = await agents.create({
-    sessionId,
-    meta: { cwd },
-    ...(selection ? { agentOptions: { provider: selection.provider, model: selection.model, reasoningEffort: selection.reasoningEffort } } : {}),
-  });
+  const defaults = svc("agentDefaultModel");
+  let selection;
   try {
-    const registry = ctxRef.get("workspaceRegistry");
-    const target = registry?.resolveByPath?.(cwd);
-    if (target && typeof target.attachSession === "function") await target.attachSession(sessionId);
+    selection = typeof defaults?.currentSelection === "function" ? defaults.currentSelection() : undefined;
   } catch {
-    // 挂不进工作区也能修
+    selection = undefined;
   }
-  const { createUserMessage } = await import("@deepseek-ai/dsh-llm");
-  agent.followup(createUserMessage({ content: [{ type: "text", text: buildFixPrompt(diag) }], source: { kind: "user" } }));
-  invalidate();
-  return { ok: true, sessionId };
+  let attached = false;
+  try {
+    const { agent } = await agents.create({
+      sessionId,
+      meta: { cwd, workspaceId: workspace.id || undefined },
+      ...(selection ? { agentOptions: { provider: selection.provider, model: selection.model, reasoningEffort: selection.reasoningEffort } } : {}),
+    });
+    const registry = svc("workspaceRegistry");
+    try {
+      const target = registry?.resolveByPath?.(cwd) || (workspace.id ? registry?.get?.(workspace.id) : undefined);
+      if (target && typeof target.attachSession === "function") {
+        await target.attachSession(sessionId);
+        attached = true;
+      }
+    } catch {
+      // 挂不进工作区也能修，只是会出现在“未分组”里
+    }
+    await recordFixSession(sessionId);
+    const { createUserMessage } = await import("@deepseek-ai/dsh-llm");
+    agent.followup(createUserMessage({ content: [{ type: "text", text: buildFixPrompt(diag) }], source: { kind: "user" } }));
+    invalidate();
+    return { ok: true, sessionId, attached, workspaceId: workspace.id || null, cwd };
+  } catch (error) {
+    await recordFixSession(sessionId);
+    return { ok: false, sessionId, message: error instanceof Error ? error.message : String(error) };
+  }
 }
-
 // ── 手动补写 ─────────────────────────────────────────────
 async function replayBatch(limit) {
   const conf = await readOvcli();
@@ -479,19 +633,16 @@ async function replayBatch(limit) {
         await unlink(path);
         const base0 = baseOf(name);
         suppress([base0]);
-        imported = imported.filter((it) => it.base !== base0);
-        imported.unshift({
+        await loadStore();
+        pushRecord({
           base: base0,
           name,
           sessionId: entry.sessionId || "",
-          type: entry.type || "unknown",
-          createdAt: Number(entry.createdAt) || 0,
-          retries: Number(entry.retries) || 0,
-          preview: previewOf(entry.payload),
           title: titles.get(entry.sessionId) || "",
-          importedAt: Date.now(),
+          type: entry.type || "写入",
+          preview: previewOf(entry.payload),
+          at: Date.now(),
         });
-        if (imported.length > MAX_IMPORTED) imported = imported.slice(0, MAX_IMPORTED);
         ok += 1;
       } else {
         fail += 1;
@@ -552,38 +703,88 @@ async function act(file, action) {
   return { ok: true };
 }
 
+/** 暂停：停掉 OpenViking 服务 —— 服务在时，记忆是直写的，只有服务停了才会进队列。 */
 async function pause() {
-  const active = dirOf("pending");
-  const pausedDir = dirOf("paused");
-  suppress([...snapshot.keys()]);
-  if (await exists(pausedDir)) return;
-  if (await exists(active)) await rename(active, pausedDir);
-  else await mkdir(pausedDir, { recursive: true });
-  await mkdir(active, { recursive: true });
+  await mkdir(ovHome(), { recursive: true });
+  try { await writeFile(PAUSE_FLAG, new Date().toISOString(), "utf8"); } catch { /* 忽略 */ }
+  const stopped = await stopServer();
+  invalidate();
+  return { paused: true, stopped };
 }
 
 async function resume() {
-  const active = dirOf("pending");
+  try { await unlink(PAUSE_FLAG); } catch { /* 本来就没暂停 */ }
+  // 兼容老版本：曾把队列整目录改名为 pending.paused，搬回来
   const pausedDir = dirOf("paused");
-  if (!(await exists(pausedDir))) return;
-  const names = await namesIn(pausedDir, ".json");
-  suppress(names.map(baseOf));
-  await mkdir(active, { recursive: true });
-  const existing = new Set(await namesIn(active, ".json"));
-  for (const name of names) {
-    if (existing.has(name)) continue;
-    try { await rename(join(pausedDir, name), join(active, name)); } catch { /* 留在暂停区 */ }
-  }
-  if ((await namesIn(pausedDir, ".json")).length === 0) {
-    try {
-      await rename(pausedDir, pausedDir + ".old");
-      await (await import("node:fs/promises")).rm(pausedDir + ".old", { recursive: true, force: true });
-    } catch {
-      // 忽略
+  if (await exists(pausedDir)) {
+    const names = await namesIn(pausedDir, ".json");
+    suppress(names.map(baseOf));
+    await mkdir(dirOf("pending"), { recursive: true });
+    const existing = new Set(await namesIn(dirOf("pending"), ".json"));
+    for (const name of names) {
+      if (existing.has(name)) continue;
+      try { await rename(join(pausedDir, name), join(dirOf("pending"), name)); } catch { /* 留着 */ }
     }
   }
+  const started = await startServer();
+  // 等服务起来，再把积压推一批
+  let up = false;
+  for (let i = 0; i < 20; i += 1) {
+    await new Promise((r) => setTimeout(r, 1000));
+    const health = await serverHealth();
+    if (health.up) { up = true; break; }
+  }
+  let replayed = null;
+  if (up) {
+    try { replayed = await replayBatch(100); } catch { /* 补写失败不影响恢复 */ }
+  }
+  invalidate();
+  return { paused: false, started, up, replayed };
 }
 
+async function serverPid() {
+  const { execFile } = await import("node:child_process");
+  let port = "1933";
+  try {
+    const conf = JSON.parse(await readFile(join(ovHome(), "ovcli.conf"), "utf8"));
+    const m = /:(\d+)/.exec(String(conf.url || ""));
+    if (m) port = m[1];
+  } catch {
+    // 用默认端口
+  }
+  const stdout = await new Promise((resolve) => {
+    execFile("netstat", ["-ano"], { windowsHide: true, timeout: 8000 }, (error, out) => resolve(String(out || "")));
+  });
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!/LISTENING/i.test(line)) continue;
+    if (!new RegExp("[:.]" + port + "\\s").test(line)) continue;
+    const pid = line.trim().split(/\s+/).pop();
+    if (/^\d+$/.test(pid)) return pid;
+  }
+  return null;
+}
+
+async function stopServer() {
+  const pid = await serverPid();
+  if (!pid) return false;
+  const { execFile } = await import("node:child_process");
+  await new Promise((resolve) => execFile("taskkill", ["/PID", pid, "/T", "/F"], { windowsHide: true }, () => resolve()));
+  await new Promise((r) => setTimeout(r, 800));
+  const still = await serverPid();
+  return !still;
+}
+
+async function startServer() {
+  const script = join(ovHome(), "start-server.cmd");
+  if (!(await exists(script))) return false;
+  try {
+    const child = spawn("cmd.exe", ["/c", script], { detached: true, stdio: "ignore", windowsHide: true, creationFlags: 0x08000000 });
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
 /** 启动时把“关闭”的条目放回队列：下次启动继续录入。 */
 async function restoreHold() {
   const holdDir = dirOf("hold");
@@ -655,7 +856,7 @@ async function emptySessions() {
   return all.filter(looksEmpty).sort((a, b) => b.bytes - a.bytes);
 }
 
-async function deleteEmpty(ids) {
+async function deleteEmpty(ids, guard = true) {
   const trash = join(homedir(), ".dsh", "trash-sessions");
   await mkdir(trash, { recursive: true });
   const all = await scanSessions();
@@ -664,7 +865,7 @@ async function deleteEmpty(ids) {
   const refused = [];
   for (const id of ids) {
     const session = byId.get(id);
-    if (!session || !looksEmpty(session)) { refused.push(id); continue; }
+    if (!session || (guard && !looksEmpty(session))) { refused.push(id); continue; }
     try {
       await rename(join(homedir(), ".dsh", "sessions", session.folder, id), join(trash, id));
     } catch {
@@ -693,6 +894,36 @@ async function deleteEmpty(ids) {
   return { removed, refused, trash };
 }
 
+// ── 自动修复留下的会话：记录 + 一键清理 ───────────────────
+const FIX_LOG = join(ovHome(), "memory-box-fix-sessions.json");
+
+async function recordFixSession(sessionId) {
+  try {
+    let ids = [];
+    try {
+      const raw = JSON.parse(await readFile(FIX_LOG, "utf8"));
+      if (Array.isArray(raw?.ids)) ids = raw.ids.filter((x) => typeof x === "string");
+    } catch { /* 首次 */ }
+    if (!ids.includes(sessionId)) ids.push(sessionId);
+    await mkdir(ovHome(), { recursive: true });
+    await writeFile(FIX_LOG, JSON.stringify({ ids }), "utf8");
+  } catch { /* 记录失败不影响修复 */ }
+}
+
+async function cleanupFixSessions() {
+  let ids = [];
+  try {
+    const raw = JSON.parse(await readFile(FIX_LOG, "utf8"));
+    if (Array.isArray(raw?.ids)) ids = raw.ids.filter((x) => typeof x === "string");
+  } catch { /* 没有记录 */ }
+  // 除了登记过的修复会话，再顺带清掉“未命名 + 0 轮”的空会话（有内容的一律不动）
+  const empties = (await emptySessions()).map((x) => x.sessionId);
+  for (const id of empties) if (!ids.includes(id)) ids.push(id);
+  if (ids.length === 0) return { removed: [], refused: [], none: true };
+  const result = await deleteEmpty(ids, false);
+  try { await writeFile(FIX_LOG, JSON.stringify({ ids: [] }), "utf8"); } catch { /* 忽略 */ }
+  return result;
+}
 const json = (body) => Response.json(body, { headers: { "cache-control": "no-store" } });
 const fail = (code, message) => json({ ok: false, error: { code, message } });
 
@@ -748,7 +979,10 @@ export function apply(ctx) {
   });
 
   route("/api/memory-box/clear-imported", async () => {
-    imported = [];
+    await loadStore();
+    store.records = [];
+    store.clearedBefore = Date.now();
+    scheduleSave();
     invalidate();
     return json({ ok: true, value: await payload() });
   });
@@ -803,6 +1037,22 @@ export function apply(ctx) {
     }
   });
 
+  route("/api/memory-box/cleanup-fix", async () => {
+    try {
+      return json({ ok: true, value: await cleanupFixSessions() });
+    } catch (error) {
+      return fail("cleanup-fix", error instanceof Error ? error.message : String(error));
+    }
+  });
+
+  route("/api/memory-box/register-fix", async (request) => {
+    const body = await readBody(request);
+    const id = String(body.sessionId || "");
+    if (!/^session-[\w-]{8,}$/.test(id)) return fail("bad-request", "sessionId 无效");
+    await recordFixSession(id);
+    return json({ ok: true, value: { sessionId: id } });
+  });
+
   route("/api/memory-box/diagnose", async () => {
     try {
       return json({ ok: true, value: await diagnose() });
@@ -822,4 +1072,4 @@ export function apply(ctx) {
   });
 }
 
-export const __debug = { collect, act, pause, resume, diagnose, emptySessions, deleteEmpty, replayBatch };
+export const __debug = { collect, act, pause, resume, diagnose, emptySessions, deleteEmpty, replayBatch, autoFix, apply };
