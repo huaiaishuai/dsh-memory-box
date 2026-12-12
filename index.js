@@ -15,7 +15,7 @@ import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 
-export const name = "memory-box";
+export const name = "dsh-memory-box";
 export const inject = ["connection"];
 
 const CACHE_MS = 1000;

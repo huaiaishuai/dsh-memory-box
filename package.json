@@ -1,6 +1,6 @@
 {
   "name": "dsh-memory-box",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "displayName": "Memory Box",
   "description": "Memory Box（记忆队列）：实时查看并控制 OpenViking 记忆写入队列——按会话显示待写条数、单条保留/关闭/清理/恢复、整体暂停/恢复、手动补写 100 条、服务离线诊断。附带跨 Agent 命令行工具（tools/memory_box.py）与 SKILL.md，Codex/Trae/Claude Code 等也能用。",
   "type": "module",
