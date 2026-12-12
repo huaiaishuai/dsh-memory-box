@@ -787,7 +787,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ["slots", "remote"],
+      inject: ["slots"],
       apply(ctx) {
         const getRemote = () => {
       // ctx.remote 在未注入时会抛异常，必须包起来；没有 remote 就走后台 /autofix
